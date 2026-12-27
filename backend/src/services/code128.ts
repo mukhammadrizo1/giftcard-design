@@ -1,8 +1,7 @@
 // Pure TypeScript ISO/IEC 15417 Code 128 barcode encoder (Set B + Set C optimization).
-// Returns module run-lengths starting with a bar: [bar, space, bar, space, ...].
-// Zero external dependencies, sub-microsecond execution per barcode.
+// Exports raw symbol patterns (for PDF Type3 vector font) and a zero-allocation symbol encoder.
 
-const CODE128_PATTERNS: readonly string[] = [
+export const CODE128_PATTERNS: readonly string[] = [
   '212222', '222122', '222221', '121223', '121322', '131222', '122213', '122312', '132212', '221213',
   '221312', '231212', '112232', '122132', '122231', '113222', '123122', '123221', '223211', '221132',
   '221231', '213212', '223112', '312131', '311222', '321122', '321221', '312212', '322112', '322211',
@@ -16,11 +15,6 @@ const CODE128_PATTERNS: readonly string[] = [
   '114131', '311141', '411131', '211412', '211214', '211232', '2331112'
 ];
 
-// Precompute numeric run arrays for zero-allocation hot loop
-const PATTERN_WIDTHS: readonly (readonly number[])[] = CODE128_PATTERNS.map((p) =>
-  Array.from(p, (ch) => Number(ch))
-);
-
 const CODE_C_SWITCH = 99;
 const CODE_B_SWITCH = 100;
 const START_B = 104;
@@ -31,99 +25,103 @@ function isDigit(code: number): boolean {
   return code >= 48 && code <= 57;
 }
 
-function countDigitsFrom(str: string, index: number): number {
+function countDigitsFrom(str: string, index: number, len: number): number {
   let n = 0;
-  while (index + n < str.length && isDigit(str.charCodeAt(index + n))) {
+  while (index + n < len && isDigit(str.charCodeAt(index + n))) {
     n++;
   }
   return n;
 }
 
+export interface Code128Encoded {
+  length: number;       // number of symbols written to outBuf
+  totalModules: number; // total bar+space module width (11 * (len-1) + 13)
+}
+
 /**
- * Encode printable ASCII text into optimal Code 128 symbol values (including start, checksum, stop).
+ * Zero-allocation Code 128 encoder writing symbol bytes (0..106) into `outBuf`.
+ * Returns symbol count and total module width.
  */
-export function encodeCode128Symbols(rawText: string): number[] {
-  // Replace non-printable ASCII characters safely; fallback to 'V0' if empty
-  const text = (rawText || 'V0').replace(/[^\x20-\x7E]/g, '') || 'V0';
-  const len = text.length;
-  const symbols: number[] = [];
+export function encodeCode128SymbolsInto(rawText: string, outBuf: Uint8Array): Code128Encoded {
+  const src = rawText || 'V0';
+  const srcLen = src.length;
+  let symLen = 0;
+  const maxPayload = outBuf.length - 2; // reserve space for checksum + stop
 
-  let i = 0;
-  let inCodeC = false;
-
-  const startDigits = countDigitsFrom(text, 0);
-  if (startDigits >= 4 || (startDigits === len && len >= 2 && len % 2 === 0)) {
-    symbols.push(START_C);
-    inCodeC = true;
-  } else {
-    symbols.push(START_B);
+  // Check if input has at least one printable ASCII char
+  let startIdx = 0;
+  while (startIdx < srcLen) {
+    const c = src.charCodeAt(startIdx);
+    if (c >= 32 && c <= 126) break;
+    startIdx++;
   }
 
-  while (i < len) {
-    if (inCodeC) {
-      if (i + 1 < len && isDigit(text.charCodeAt(i)) && isDigit(text.charCodeAt(i + 1))) {
-        symbols.push((text.charCodeAt(i) - 48) * 10 + (text.charCodeAt(i + 1) - 48));
-        i += 2;
-      } else {
-        symbols.push(CODE_B_SWITCH);
-        inCodeC = false;
+  if (startIdx === srcLen) {
+    // Fallback to 'V0'
+    outBuf[0] = START_B;
+    outBuf[1] = 86 - 32; // 'V'
+    outBuf[2] = 48 - 32; // '0'
+    symLen = 3;
+  } else {
+    // Count leading digits quickly (only optimize fast path when all printable ASCII)
+    let allPrintable = true;
+    for (let k = startIdx; k < srcLen; k++) {
+      const c = src.charCodeAt(k);
+      if (c < 32 || c > 126) {
+        allPrintable = false;
+        break;
       }
+    }
+    const text = allPrintable ? (startIdx === 0 ? src : src.slice(startIdx)) : src.replace(/[^\x20-\x7E]/g, '') || 'V0';
+    const len = text.length;
+
+    let i = 0;
+    let inCodeC = false;
+    const startDigits = countDigitsFrom(text, 0, len);
+    if (startDigits >= 4 || (startDigits === len && len >= 2 && (len & 1) === 0)) {
+      outBuf[symLen++] = START_C;
+      inCodeC = true;
     } else {
-      const digits = countDigitsFrom(text, i);
-      if (digits >= 4 || (digits >= 2 && i + digits === len && digits % 2 === 0)) {
-        // Odd digit run: encode one digit in Set B before switching to Set C
-        if (digits % 2 === 1) {
-          symbols.push(text.charCodeAt(i) - 32);
+      outBuf[symLen++] = START_B;
+    }
+
+    while (i < len && symLen < maxPayload) {
+      const c = text.charCodeAt(i);
+      if (inCodeC) {
+        if (i + 1 < len && isDigit(c) && isDigit(text.charCodeAt(i + 1))) {
+          outBuf[symLen++] = (c - 48) * 10 + (text.charCodeAt(i + 1) - 48);
+          i += 2;
+        } else {
+          outBuf[symLen++] = CODE_B_SWITCH;
+          inCodeC = false;
+        }
+      } else {
+        const digits = countDigitsFrom(text, i, len);
+        if (digits >= 4 || (digits >= 2 && i + digits === len && (digits & 1) === 0)) {
+          if ((digits & 1) === 1) {
+            outBuf[symLen++] = c - 32;
+            i += 1;
+            if (symLen >= maxPayload) break;
+          }
+          outBuf[symLen++] = CODE_C_SWITCH;
+          inCodeC = true;
+        } else {
+          outBuf[symLen++] = c - 32;
           i += 1;
         }
-        symbols.push(CODE_C_SWITCH);
-        inCodeC = true;
-      } else {
-        symbols.push(text.charCodeAt(i) - 32);
-        i += 1;
       }
     }
   }
 
-  // Mod 103 checksum
-  let checksum = symbols[0];
-  for (let pos = 1; pos < symbols.length; pos++) {
-    checksum += symbols[pos] * pos;
+  let checksum = outBuf[0];
+  for (let pos = 1; pos < symLen; pos++) {
+    checksum += outBuf[pos] * pos;
   }
-  symbols.push(checksum % 103);
-  symbols.push(STOP);
+  outBuf[symLen++] = checksum % 103;
+  outBuf[symLen++] = STOP;
 
-  return symbols;
-}
-
-export interface Code128Bar {
-  x: number; // in module units
-  w: number; // in module units
-}
-
-export interface Code128Layout {
-  totalModules: number;
-  bars: Code128Bar[];
-}
-
-/**
- * Compute vector bar positions in module units for a Code 128 barcode.
- */
-export function encodeCode128Bars(rawText: string): Code128Layout {
-  const symbols = encodeCode128Symbols(rawText);
-  const bars: Code128Bar[] = [];
-  let cursor = 0;
-
-  for (let s = 0; s < symbols.length; s++) {
-    const widths = PATTERN_WIDTHS[symbols[s]];
-    for (let k = 0; k < widths.length; k++) {
-      const w = widths[k];
-      if ((k & 1) === 0) {
-        bars.push({ x: cursor, w });
-      }
-      cursor += w;
-    }
-  }
-
-  return { totalModules: cursor, bars };
+  return {
+    length: symLen,
+    totalModules: (symLen - 1) * 11 + 13
+  };
 }

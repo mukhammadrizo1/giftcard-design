@@ -3,12 +3,12 @@ import path from 'node:path';
 import { PdfGenerator } from '../services/pdfGenerator.js';
 
 function runTest() {
-  console.log('Testing Pure-Vector Cloudflare Worker PDF Engine...');
+  console.log('Testing Type3 Code 128 Pure-Vector PDF Engine...');
 
   // Warm up (isolate init)
   PdfGenerator.generatePdf({ amount: '50000', expiryDate: '2027-12-31', barcodes: ['WARM01'] });
 
-  const cases = [1, 21, 42, 105, 210, 500];
+  const cases = [1, 21, 42, 105, 500, 1000, 5000, 10000];
   let samplePdf: Uint8Array | null = null;
 
   for (const count of cases) {
@@ -20,16 +20,18 @@ function runTest() {
       barcodes
     });
     const ms = performance.now() - t0;
-    console.log(`  ${String(count).padStart(3)} cards -> ${ms.toFixed(2)} ms | ${(pdf.byteLength / 1024).toFixed(1)} KB`);
+    console.log(
+      `  ${String(count).padStart(5)} cards -> ${ms.toFixed(2).padStart(6)} ms | ${(pdf.byteLength / 1024).toFixed(1).padStart(8)} KB (${(pdf.byteLength / (1024 * 1024)).toFixed(2)} MB)`
+    );
     if (count === 42) samplePdf = pdf;
   }
 
   if (samplePdf) {
     const outputDir = path.join(process.cwd(), 'temp');
     fs.mkdirSync(outputDir, { recursive: true });
-    const outputPath = path.join(outputDir, 'test_output.pdf');
+    const outputPath = path.join(outputDir, 'test_type3.pdf');
     fs.writeFileSync(outputPath, samplePdf);
-    console.log(`✅ Saved 42-card sample PDF to ${outputPath}`);
+    console.log(`✅ Saved 42-card Type3 sample PDF to ${outputPath}`);
   }
 }
 

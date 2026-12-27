@@ -9,7 +9,7 @@ High-performance gift card print layout generator and Telegram Bot for Korzinka 
 * **Ultra-Fast Pure-Vector PDF Engine (Edge-Native)**:
   * Zero runtime `pdfkit` / `fontkit` / PNG overhead — generates pure PDF 1.4 directly in Cloudflare Workers.
   * Embedded `Korzinka-Regular` and `Korzinka-Bold` CID-keyed OpenType CFF fonts (`CIDFontType0C`, pre-compressed at build time).
-  * Pure vector ISO/IEC 15417 Code 128 barcodes (Set B + Set C optimization) and vector SVG social icons.
+  * Pure vector ISO/IEC 15417 Code 128 barcodes encoded as a 107-glyph PDF Type3 vector font (up to 10,000 cards per request) and vector SVG social icons.
   * Shared PDF Form XObject template for static card elements so multi-page PDFs stay tiny and generate in a few milliseconds (well within Cloudflare Workers Free 10 ms CPU limit).
   * Exact print dimensions: `320mm × 450mm` sheets, `3×7` grid (21 cards/sheet), `86mm × 54mm` card die-cuts.
 * **Integrated Telegram Bot (`grammY` Webhook + Workers KV)**:

@@ -1,9 +1,12 @@
-// Ultra-fast pure-vector PDF 1.4 generator built specifically for Cloudflare Workers.
-// Zero runtime font parsing, zero PNG encoding, zero Node.js built-ins.
-// Embeds real Korzinka-Regular & Korzinka-Bold CIDFontType0C fonts and vector Code 128 barcodes.
+// Ultra-fast pure-vector PDF 1.4 generator built for Cloudflare Workers.
+// Key optimizations for up to 10,000+ cards at minimal CPU & file size:
+//   1. Code 128 barcodes rendered via an embedded 107-glyph PDF Type3 vector font (~9 B/barcode vs ~950 B).
+//   2. Static card text & vector SVG social icons stored once in a shared Form XObject (/S).
+//   3. Pre-compressed Korzinka-Regular & Korzinka-Bold CIDFontType0C fonts (zero runtime zlib/fontkit).
+//   4. Pre-allocated Uint8Array ByteWriter with cached per-slot transforms and module scale strings.
 
 import { CARDS_PER_PAGE, PAPER_CONFIG } from '../config.js';
-import { encodeCode128Bars } from './code128.js';
+import { CODE128_PATTERNS, encodeCode128SymbolsInto } from './code128.js';
 import { KORZINKA_BOLD, KORZINKA_REGULAR, type EmbeddedFontData } from './fontData.js';
 import { svgPathToPdfOps } from './svgPath.js';
 
@@ -30,7 +33,7 @@ const mm = (val: number): number => val * MM_TO_PT;
 const PAPER_WIDTH_PT = mm(PAPER_CONFIG.widthMm);
 const PAPER_HEIGHT_PT = mm(PAPER_CONFIG.heightMm);
 
-const encoder = new TextEncoder();
+const textEncoder = new TextEncoder();
 
 // Standard Helvetica glyph widths (per 1000 em) for printable ASCII 32..126
 const HELVETICA_WIDTHS: readonly number[] = [
@@ -54,7 +57,96 @@ const TG_ICON_OPS = svgPathToPdfOps(
   'M248,8C111.033,8,0,119.033,0,256S111.033,504,248,504,496,392.967,496,256,384.967,8,248,8ZM362.952,176.66c-3.732,39.215-19.881,134.378-28.1,178.3-3.476,18.584-10.322,24.816-16.948,25.425-14.4,1.326-25.338-9.517-39.287-18.661-21.827-14.308-34.158-23.215-55.346-37.177-24.485-16.135-8.612-25,5.342-39.5,3.652-3.793,67.107-61.51,68.335-66.746.153-.655.3-3.1-1.154-4.384s-3.59-.849-5.135-.5q-3.283.746-104.608,69.142-14.845,10.194-26.894,9.934c-8.855-.191-25.888-5.006-38.551-9.123-15.531-5.048-27.875-7.717-26.8-16.291q.84-6.7,18.45-13.7,108.446-47.248,144.628-62.3c68.872-28.647,83.183-33.623,92.511-33.789,2.052-.034,6.639.474,9.61,2.885a10.452,10.452,0,0,1,3.53,6.716A43.765,43.765,0,0,1,362.952,176.66Z'
 );
 
-// Precompute immutable font assets once per isolate
+// Fast numeric formatting
+function n2(v: number): string {
+  const s = v.toFixed(2);
+  return s.endsWith('.00') ? s.slice(0, -3) : s.replace(/(\.\d*?[1-9])0+$/, '$1');
+}
+
+function toPdfY(topDownY: number): number {
+  return PAPER_HEIGHT_PT - topDownY;
+}
+
+// Precompute immutable geometry constants & slot transform prefixes (only 21 slots per sheet!)
+const CARD_WIDTH_PT = mm(PAPER_CONFIG.cardWidthMm);
+const CARD_HEIGHT_PT = mm(PAPER_CONFIG.cardHeightMm);
+const OUTER_WIDTH_PT = mm(PAPER_CONFIG.outerCardWidthMm);
+const OUTER_HEIGHT_PT = mm(PAPER_CONFIG.outerCardHeightMm);
+const GAP_X_PT = mm(PAPER_CONFIG.horizontalGapMm);
+const GAP_Y_PT = mm(PAPER_CONFIG.verticalGapMm);
+const MARGIN_LEFT_PT = mm(PAPER_CONFIG.marginLeftMm);
+const MARGIN_TOP_PT = mm(PAPER_CONFIG.marginTopMm);
+const INNER_OFFSET_X = (OUTER_WIDTH_PT - CARD_WIDTH_PT) / 2;
+const INNER_OFFSET_Y = (OUTER_HEIGHT_PT - CARD_HEIGHT_PT) / 2;
+
+const PAD_TOP_PT = mm(2.8);
+const PAD_LEFT_PT = mm(4.0);
+const CONTENT_WIDTH_PT = CARD_WIDTH_PT - mm(8.0);
+const BAR_WIDTH_PT = mm(28.0);
+const BAR_HEIGHT_PT = mm(8.0);
+const BAR_LOCAL_X = PAD_LEFT_PT + (CONTENT_WIDTH_PT - BAR_WIDTH_PT) / 2;
+const BAR_LOCAL_BOTTOM_Y = CARD_HEIGHT_PT - (PAD_TOP_PT + BAR_HEIGHT_PT);
+const BARCODE_TEXT_BASELINE_LOCAL_Y =
+  CARD_HEIGHT_PT - (PAD_TOP_PT + BAR_HEIGHT_PT + mm(0.6) + (HELVETICA_ASCENDER / 1000) * 6.8);
+
+const BAR_Y_STR = n2(BAR_LOCAL_BOTTOM_Y);
+const BAR_X_STR = n2(BAR_LOCAL_X);
+const BAR_H_STR = n2(BAR_HEIGHT_PT);
+const BAR_TEXT_Y_STR = n2(BARCODE_TEXT_BASELINE_LOCAL_Y);
+const BAR_CENTER_X = BAR_LOCAL_X + BAR_WIDTH_PT / 2;
+
+const PAGE_BG_BYTES = textEncoder.encode(`1 g 0 0 ${n2(PAPER_WIDTH_PT)} ${n2(PAPER_HEIGHT_PT)} re f\n`);
+
+// Precomputed 21 slot prefix byte arrays: "q 1 0 0 1 <x> <y> cm /S Do 0 g BT /B 1 Tf "
+const SLOT_PREFIX_BYTES: readonly Uint8Array[] = Array.from({ length: CARDS_PER_PAGE }, (_, i) => {
+  const col = Math.floor(i / PAPER_CONFIG.rows);
+  const row = i % PAPER_CONFIG.rows;
+  const cardX = MARGIN_LEFT_PT + col * (OUTER_WIDTH_PT + GAP_X_PT) + INNER_OFFSET_X;
+  const cardTopY = MARGIN_TOP_PT + row * (OUTER_HEIGHT_PT + GAP_Y_PT) + INNER_OFFSET_Y;
+  const cardBottomPdfY = toPdfY(cardTopY + CARD_HEIGHT_PT);
+  return textEncoder.encode(`q 1 0 0 1 ${n2(cardX)} ${n2(cardBottomPdfY)} cm /S Do 0 g BT /B 1 Tf `);
+});
+
+// Precomputed barcode matrix middle tokens cached by totalModules (e.g. 90..350)
+const BAR_MATRIX_SUFFIX_BYTES = textEncoder.encode(` 0 0 ${BAR_H_STR} ${BAR_X_STR} ${BAR_Y_STR} Tm (`);
+const BAR_FONT_TO_TEXT_BYTES = textEncoder.encode(') Tj /H 6.8 Tf 0.3 Tc 1 0 0 1 ');
+const TEXT_TAIL_BYTES = textEncoder.encode(') Tj ET Q\n');
+const PDF_HEADER_BYTES = new Uint8Array([
+  0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x0a,
+  0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a
+]);
+const OBJ_MID_STREAM = textEncoder.encode('\nstream\n');
+const OBJ_END_STREAM = textEncoder.encode('\nendstream\nendobj\n');
+const OBJ_END = textEncoder.encode('\nendobj\n');
+
+const SX_BYTES_CACHE: Array<Uint8Array | undefined> = [];
+function getSxBytes(totalModules: number): Uint8Array {
+  let cached = SX_BYTES_CACHE[totalModules];
+  if (!cached) {
+    cached = textEncoder.encode((BAR_WIDTH_PT / totalModules).toFixed(5));
+    SX_BYTES_CACHE[totalModules] = cached;
+  }
+  return cached;
+}
+
+// Precompile immutable Type3 Code 128 font definitions (107 glyphs) once per isolate
+const TYPE3_GLYPH_NAMES = CODE128_PATTERNS.map((_, i) => `/g${i}`).join(' ');
+const TYPE3_WIDTHS = CODE128_PATTERNS.map((_, i) => (i === 106 ? '13000' : '11000')).join(' ');
+const TYPE3_CHARPROC_BYTES: readonly Uint8Array[] = CODE128_PATTERNS.map((pattern, idx) => {
+  const w = idx === 106 ? 13000 : 11000;
+  let x = 0;
+  const rects: string[] = [];
+  for (let k = 0; k < pattern.length; k++) {
+    const modW = (pattern.charCodeAt(k) - 48) * 1000;
+    if ((k & 1) === 0) {
+      rects.push(`${x} 0 ${modW} 1000 re`);
+    }
+    x += modW;
+  }
+  return textEncoder.encode(`${w} 0 0 0 ${w} 1000 d1 ${rects.join(' ')} f`);
+});
+
+// Precompute embedded CIDFontType0C assets once per isolate
 interface PreparedFont {
   data: EmbeddedFontData;
   cffBytes: Uint8Array;
@@ -90,7 +182,6 @@ function buildToUnicodeCmap(font: EmbeddedFontData): Uint8Array {
     'endcodespacerange'
   ];
 
-  // PDF CMap spec allows at most 100 entries per beginbfchar block
   for (let i = 0; i < entries.length; i += 100) {
     const chunk = entries.slice(i, i + 100);
     lines.push(`${chunk.length} beginbfchar`);
@@ -103,7 +194,7 @@ function buildToUnicodeCmap(font: EmbeddedFontData): Uint8Array {
   }
 
   lines.push('endcmap', 'CMapName currentdict /CMap defineresource pop', 'end', 'end');
-  return encoder.encode(lines.join('\n'));
+  return textEncoder.encode(lines.join('\n'));
 }
 
 function prepareFont(font: EmbeddedFontData): PreparedFont {
@@ -118,21 +209,166 @@ function prepareFont(font: EmbeddedFontData): PreparedFont {
 const FONT_REGULAR = prepareFont(KORZINKA_REGULAR);
 const FONT_BOLD = prepareFont(KORZINKA_BOLD);
 
-// Fast numeric formatting for PDF coordinates
-function n2(v: number): string {
-  const s = v.toFixed(2);
-  return s.endsWith('.00') ? s.slice(0, -3) : s.replace(/(\.\d*?[1-9])0+$/, '$1');
-}
+// Growable raw byte writer — zero per-card string concat or TextEncoder overhead
+class ByteWriter {
+  buf: Uint8Array;
+  pos = 0;
 
-function toPdfY(topDownY: number): number {
-  return PAPER_HEIGHT_PT - topDownY;
+  constructor(initialCapacity: number) {
+    this.buf = new Uint8Array(Math.max(1024, initialCapacity));
+  }
+
+  ensure(extra: number): void {
+    const needed = this.pos + extra;
+    if (needed <= this.buf.length) return;
+    let nextCap = this.buf.length * 2;
+    while (nextCap < needed) nextCap *= 2;
+    const grown = new Uint8Array(nextCap);
+    grown.set(this.buf.subarray(0, this.pos));
+    this.buf = grown;
+  }
+
+  writeBytes(src: Uint8Array): void {
+    this.ensure(src.length);
+    this.buf.set(src, this.pos);
+    this.pos += src.length;
+  }
+
+  writeAscii(str: string): void {
+    const len = str.length;
+    this.ensure(len);
+    const b = this.buf;
+    let p = this.pos;
+    for (let i = 0; i < len; i++) {
+      b[p++] = str.charCodeAt(i);
+    }
+    this.pos = p;
+  }
+
+  writeByte(byte: number): void {
+    this.ensure(1);
+    this.buf[this.pos++] = byte;
+  }
+
+  /**
+   * Write a non-negative integer as ASCII digits directly (zero allocations).
+   */
+  writeUint(val: number): void {
+    this.ensure(12);
+    const b = this.buf;
+    let p = this.pos;
+    if (val === 0) {
+      b[p++] = 48;
+      this.pos = p;
+      return;
+    }
+    const start = p;
+    let n = val | 0;
+    while (n > 0) {
+      const q = (n / 10) | 0;
+      b[p++] = 48 + (n - q * 10);
+      n = q;
+    }
+    // Reverse digits in place
+    let l = start;
+    let r = p - 1;
+    while (l < r) {
+      const tmp = b[l];
+      b[l] = b[r];
+      b[r] = tmp;
+      l++;
+      r--;
+    }
+    this.pos = p;
+  }
+
+  /**
+   * Write a number with 1 decimal place (fast fixed formatting for coordinates).
+   */
+  writeFixed1(val: number): void {
+    this.ensure(14);
+    let tenths = Math.round(val * 10);
+    if (tenths < 0) {
+      this.buf[this.pos++] = 45; // '-'
+      tenths = -tenths;
+    }
+    const intPart = (tenths / 10) | 0;
+    const frac = tenths - intPart * 10;
+    this.writeUint(intPart);
+    if (frac !== 0) {
+      this.buf[this.pos++] = 46; // '.'
+      this.buf[this.pos++] = 48 + frac;
+    }
+  }
+
+  /**
+   * Write raw bytes escaped as a PDF literal string body (inside `(` ... `)`).
+   */
+  writeEscapedRawBytes(src: Uint8Array, len: number): void {
+    this.ensure(len * 2);
+    const b = this.buf;
+    let p = this.pos;
+    for (let i = 0; i < len; i++) {
+      const v = src[i];
+      if (v === 40 || v === 41 || v === 92) {
+        // '(', ')', '\'
+        b[p++] = 92;
+        b[p++] = v;
+      } else if (v === 13) {
+        // '\r' -> \r
+        b[p++] = 92;
+        b[p++] = 114;
+      } else if (v === 10) {
+        // '\n' -> \n
+        b[p++] = 92;
+        b[p++] = 110;
+      } else {
+        b[p++] = v;
+      }
+    }
+    this.pos = p;
+  }
+
+  /**
+   * Write printable ASCII characters of `str` escaped for PDF literal string body.
+   */
+  writeEscapedAsciiText(str: string): void {
+    const len = str.length;
+    this.ensure(len * 2);
+    const b = this.buf;
+    let p = this.pos;
+    for (let i = 0; i < len; i++) {
+      const v = str.charCodeAt(i);
+      if (v < 32 || v > 126) continue;
+      if (v === 40 || v === 41 || v === 92) {
+        b[p++] = 92;
+      }
+      b[p++] = v;
+    }
+    this.pos = p;
+  }
+
+  writeZeroPadded10(val: number): void {
+    this.ensure(10);
+    const b = this.buf;
+    let n = val;
+    for (let i = 9; i >= 0; i--) {
+      const q = (n / 10) | 0;
+      b[this.pos + i] = 48 + (n - q * 10);
+      n = q;
+    }
+    this.pos += 10;
+  }
+
+  toUint8Array(): Uint8Array {
+    return this.buf.subarray(0, this.pos);
+  }
 }
 
 function encodeFontHex(text: string, font: EmbeddedFontData): string {
   let out = '';
   for (let i = 0; i < text.length; i++) {
-    const cp = text.charCodeAt(i);
-    const gid = font.cpToGid[cp] ?? 0;
+    const gid = font.cpToGid[text.charCodeAt(i)] ?? 0;
     out += gid.toString(16).toUpperCase().padStart(4, '0');
   }
   return out;
@@ -147,46 +383,25 @@ function measureTextWidth(text: string, font: EmbeddedFontData, fontSize: number
   return (total / 1000) * fontSize;
 }
 
-function measureHelveticaWidth(text: string, fontSize: number, charSpacing: number): number {
-  let total = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    const w = code >= 32 && code <= 126 ? HELVETICA_WIDTHS[code - 32] : 556;
-    total += (w / 1000) * fontSize;
-  }
-  if (text.length > 1) {
-    total += (text.length - 1) * charSpacing;
-  }
-  return total;
-}
-
-function escapePdfLiteral(text: string): string {
-  let out = '';
+function measureHelveticaWidth68(text: string): number {
+  let units = 0;
+  let count = 0;
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
     if (code < 32 || code > 126) continue;
-    const ch = text[i];
-    if (ch === '\\' || ch === '(' || ch === ')') {
-      out += '\\' + ch;
-    } else {
-      out += ch;
-    }
+    units += HELVETICA_WIDTHS[code - 32];
+    count++;
   }
-  return out;
+  return units * 0.0068 + (count > 1 ? (count - 1) * 0.3 : 0);
 }
 
 function lineHeightPt(font: EmbeddedFontData, fontSize: number, lineGap: number): number {
   return ((font.ascender - font.descender) / 1000) * fontSize + lineGap;
 }
 
-/**
- * Simple word-wrap matching PDFKit behavior for pre-segmented lines.
- */
 function wrapText(text: string, font: EmbeddedFontData, fontSize: number, maxWidth: number): string[] {
   const result: string[] = [];
-  const paragraphs = text.split('\n');
-
-  for (const para of paragraphs) {
+  for (const para of text.split('\n')) {
     if (!para) {
       result.push('');
       continue;
@@ -208,198 +423,185 @@ function wrapText(text: string, font: EmbeddedFontData, fontSize: number, maxWid
     }
     if (line) result.push(line);
   }
-
   return result;
 }
 
-/**
- * Pre-render all static card elements (texts + vector social icons) relative to (0, 0) card origin
- * so every card in a batch only emits a translation matrix + dynamic barcode!
- */
-function buildStaticCardTemplate(texts: FormattedTexts): {
-  uzTitleOps: string;
-  footerOps: string;
-} {
-  const cardWidthPt = mm(PAPER_CONFIG.cardWidthMm);
-  const cardHeightPt = mm(PAPER_CONFIG.cardHeightMm);
-  const padTopPt = mm(2.8);
-  const padLeftPt = mm(4.0);
-  const contentWidthPt = cardWidthPt - mm(8.0);
-
+function buildStaticCardBytes(texts: FormattedTexts): Uint8Array {
   const barHeightPt = mm(8.0);
-  const textY = padTopPt + barHeightPt + mm(0.6);
+  const textY = PAD_TOP_PT + barHeightPt + mm(0.6);
 
-  // 2. Uzbek section
   const uzTitleY = textY + mm(3.4);
   const uzTitleBaseline = uzTitleY + (KORZINKA_BOLD.ascender / 1000) * 7.2;
 
   const uzBodyY = uzTitleY + mm(3.0);
-  const uzLines = wrapText(texts.descUz, KORZINKA_REGULAR, 5.1, contentWidthPt);
+  const uzLines = wrapText(texts.descUz, KORZINKA_REGULAR, 5.1, CONTENT_WIDTH_PT);
   const bodyLineHeight = lineHeightPt(KORZINKA_REGULAR, 5.1, 0.5);
   const uzHeight = uzLines.length * bodyLineHeight;
 
-  // 3. Russian section
   const ruTitleY = uzBodyY + uzHeight + mm(1.3);
   const ruTitleBaseline = ruTitleY + (KORZINKA_BOLD.ascender / 1000) * 7.2;
 
   const ruBodyY = ruTitleY + mm(3.0);
-  const ruLines = wrapText(texts.descRu, KORZINKA_REGULAR, 5.1, contentWidthPt);
+  const ruLines = wrapText(texts.descRu, KORZINKA_REGULAR, 5.1, CONTENT_WIDTH_PT);
 
-  // 4. Footer section
-  const footerY = cardHeightPt - mm(3.6);
+  const footerY = CARD_HEIGHT_PT - mm(3.6);
   const footerBaseline = footerY + (KORZINKA_REGULAR.ascender / 1000) * 5.2;
   const iconSizePt = mm(2.0);
   const iconScale = iconSizePt / 512;
   const iconTopY = footerY - 0.4;
 
   const webWidth = measureTextWidth(texts.website, KORZINKA_REGULAR, 5.2);
-  const webX = padLeftPt + (contentWidthPt - webWidth) / 2;
-
+  const webX = PAD_LEFT_PT + (CONTENT_WIDTH_PT - webWidth) / 2;
   const phoneWidth = measureTextWidth(texts.phone, KORZINKA_REGULAR, 5.2);
-  const phoneX = padLeftPt + contentWidthPt - phoneWidth;
+  const phoneX = PAD_LEFT_PT + CONTENT_WIDTH_PT - phoneWidth;
+  const handleX = PAD_LEFT_PT + iconSizePt * 3.3;
 
-  const handleX = padLeftPt + iconSizePt * 3.3;
+  const yFromTop = (ty: number) => CARD_HEIGHT_PT - ty;
 
-  // Build text stream relative to card top-left (card origin shifted via `cm` transform)
-  // Inside the card transform, (0, 0) is bottom-left of card, height is cardHeightPt.
-  const yFromTop = (ty: number) => cardHeightPt - ty;
+  const ops: string[] = [
+    '0 g',
+    `BT /F2 7.2 Tf 1 0 0 1 ${n2(PAD_LEFT_PT)} ${n2(yFromTop(uzTitleBaseline))} Tm <${encodeFontHex(texts.titleUz, KORZINKA_BOLD)}> Tj ET`,
+    'BT /F1 5.1 Tf'
+  ];
 
-  const ops: string[] = ['0 g'];
-
-  // Uzbek title
-  ops.push(`BT /F2 7.2 Tf 1 0 0 1 ${n2(padLeftPt)} ${n2(yFromTop(uzTitleBaseline))} Tm <${encodeFontHex(texts.titleUz, KORZINKA_BOLD)}> Tj ET`);
-
-  // Uzbek body
   let curBaseline = uzBodyY + (KORZINKA_REGULAR.ascender / 1000) * 5.1;
-  ops.push('BT /F1 5.1 Tf');
   for (let i = 0; i < uzLines.length; i++) {
-    ops.push(`1 0 0 1 ${n2(padLeftPt)} ${n2(yFromTop(curBaseline))} Tm <${encodeFontHex(uzLines[i], KORZINKA_REGULAR)}> Tj`);
+    ops.push(`1 0 0 1 ${n2(PAD_LEFT_PT)} ${n2(yFromTop(curBaseline))} Tm <${encodeFontHex(uzLines[i], KORZINKA_REGULAR)}> Tj`);
     curBaseline += bodyLineHeight;
   }
   ops.push('ET');
 
-  // Russian title
-  ops.push(`BT /F2 7.2 Tf 1 0 0 1 ${n2(padLeftPt)} ${n2(yFromTop(ruTitleBaseline))} Tm <${encodeFontHex(texts.titleRu, KORZINKA_BOLD)}> Tj ET`);
-
-  // Russian body
+  ops.push(
+    `BT /F2 7.2 Tf 1 0 0 1 ${n2(PAD_LEFT_PT)} ${n2(yFromTop(ruTitleBaseline))} Tm <${encodeFontHex(texts.titleRu, KORZINKA_BOLD)}> Tj ET`,
+    'BT /F1 5.1 Tf'
+  );
   curBaseline = ruBodyY + (KORZINKA_REGULAR.ascender / 1000) * 5.1;
-  ops.push('BT /F1 5.1 Tf');
   for (let i = 0; i < ruLines.length; i++) {
-    ops.push(`1 0 0 1 ${n2(padLeftPt)} ${n2(yFromTop(curBaseline))} Tm <${encodeFontHex(ruLines[i], KORZINKA_REGULAR)}> Tj`);
+    ops.push(`1 0 0 1 ${n2(PAD_LEFT_PT)} ${n2(yFromTop(curBaseline))} Tm <${encodeFontHex(ruLines[i], KORZINKA_REGULAR)}> Tj`);
     curBaseline += bodyLineHeight;
   }
-  ops.push('ET');
+  ops.push('ET', '0 g');
 
-  // Social icons (SVG Y-down -> PDF Y-up flip using negative Y scale)
-  const fOps: string[] = ['0 g'];
   const drawIcon = (iconOps: string, xOffset: number) => {
-    fOps.push(
+    ops.push(
       `q ${iconScale.toFixed(6)} 0 0 ${(-iconScale).toFixed(6)} ${n2(xOffset)} ${n2(yFromTop(iconTopY))} cm`,
       iconOps,
       'f Q'
     );
   };
-  drawIcon(FB_ICON_OPS, padLeftPt);
-  drawIcon(IG_ICON_OPS, padLeftPt + iconSizePt * 0.95);
-  drawIcon(TG_ICON_OPS, padLeftPt + iconSizePt * 2.0);
+  drawIcon(FB_ICON_OPS, PAD_LEFT_PT);
+  drawIcon(IG_ICON_OPS, PAD_LEFT_PT + iconSizePt * 0.95);
+  drawIcon(TG_ICON_OPS, PAD_LEFT_PT + iconSizePt * 2.0);
 
-  // Footer texts
-  fOps.push(
-    `BT /F1 5.2 Tf`,
+  ops.push(
+    'BT /F1 5.2 Tf',
     `1 0 0 1 ${n2(handleX)} ${n2(yFromTop(footerBaseline))} Tm <${encodeFontHex(texts.socialHandle, KORZINKA_REGULAR)}> Tj`,
     `1 0 0 1 ${n2(webX)} ${n2(yFromTop(footerBaseline))} Tm <${encodeFontHex(texts.website, KORZINKA_REGULAR)}> Tj`,
     `1 0 0 1 ${n2(phoneX)} ${n2(yFromTop(footerBaseline))} Tm <${encodeFontHex(texts.phone, KORZINKA_REGULAR)}> Tj`,
-    'ET'
+    'ET\n'
   );
 
-  return {
-    uzTitleOps: ops.join('\n'),
-    footerOps: fOps.join('\n')
-  };
+  return textEncoder.encode(ops.join('\n'));
 }
 
-class PdfBuilder {
-  private chunks: Uint8Array[] = [];
-  private offset = 0;
-  private objOffsets: number[] = [0]; // index 0 unused
+class PdfDocWriter {
+  readonly out: ByteWriter;
+  readonly offsets: number[] = [0]; // 1-indexed object IDs
 
-  constructor() {
-    // Raw binary header: "%PDF-1.4\n%" followed by 4 high-bit bytes (0xE2 0xE3 0xCF 0xD3)
-    this.pushBytes(new Uint8Array([
-      0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x0a,
-      0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a
-    ]));
+  constructor(estimatedBytes: number) {
+    this.out = new ByteWriter(estimatedBytes);
+    this.out.writeBytes(PDF_HEADER_BYTES);
   }
 
-  private pushBytes(bytes: Uint8Array): void {
-    this.chunks.push(bytes);
-    this.offset += bytes.length;
-  }
-
-  private pushAscii(str: string): void {
-    this.pushBytes(encoder.encode(str));
-  }
-
-  /**
-   * Append a binary-safe string as raw single bytes (used for PDF header marker).
-   */
   addObject(body: string): number {
-    const id = this.objOffsets.length;
-    this.objOffsets.push(this.offset);
-    this.pushAscii(`${id} 0 obj\n${body}\nendobj\n`);
+    const id = this.offsets.length;
+    this.offsets.push(this.out.pos);
+    this.out.writeUint(id);
+    this.out.writeAscii(' 0 obj\n');
+    this.out.writeAscii(body);
+    this.out.writeBytes(OBJ_END);
     return id;
   }
 
   addStreamObject(dict: string, data: Uint8Array): number {
-    const id = this.objOffsets.length;
-    this.objOffsets.push(this.offset);
-    this.pushAscii(`${id} 0 obj\n${dict}\nstream\n`);
-    this.pushBytes(data);
-    this.pushAscii('\nendstream\nendobj\n');
+    const id = this.offsets.length;
+    this.offsets.push(this.out.pos);
+    this.out.writeUint(id);
+    this.out.writeAscii(' 0 obj\n');
+    this.out.writeAscii(dict);
+    this.out.writeBytes(OBJ_MID_STREAM);
+    this.out.writeBytes(data);
+    this.out.writeBytes(OBJ_END_STREAM);
     return id;
   }
 
+  beginStreamObject(): { id: number; lenOffset: number; streamStart: number } {
+    const id = this.offsets.length;
+    this.offsets.push(this.out.pos);
+    this.out.writeUint(id);
+    this.out.writeAscii(' 0 obj\n<< /Length ');
+    const lenOffset = this.out.pos;
+    // Reserve fixed 10-digit length placeholder (valid PDF integer)
+    this.out.writeAscii('0000000000 >>\nstream\n');
+    const streamStart = this.out.pos;
+    return { id, lenOffset, streamStart };
+  }
+
+  endStreamObject(lenOffset: number, streamStart: number): void {
+    const streamLen = this.out.pos - streamStart;
+    this.out.writeBytes(OBJ_END_STREAM);
+    // Patch length placeholder in-place
+    let n = streamLen;
+    for (let i = 9; i >= 0; i--) {
+      const q = (n / 10) | 0;
+      this.out.buf[lenOffset + i] = 48 + (n - q * 10);
+      n = q;
+    }
+  }
+
   reserveObject(): number {
-    const id = this.objOffsets.length;
-    this.objOffsets.push(0);
+    const id = this.offsets.length;
+    this.offsets.push(0);
     return id;
   }
 
   writeReservedObject(id: number, body: string): void {
-    this.objOffsets[id] = this.offset;
-    this.pushAscii(`${id} 0 obj\n${body}\nendobj\n`);
+    this.offsets[id] = this.out.pos;
+    this.out.writeUint(id);
+    this.out.writeAscii(' 0 obj\n');
+    this.out.writeAscii(body);
+    this.out.writeBytes(OBJ_END);
   }
 
   finalize(rootId: number, infoId: number): Uint8Array {
-    const xrefOffset = this.offset;
-    const count = this.objOffsets.length;
-    const xrefLines: string[] = [`xref\n0 ${count}\n0000000000 65535 f \n`];
+    const xrefOffset = this.out.pos;
+    const count = this.offsets.length;
+    this.out.writeAscii('xref\n0 ');
+    this.out.writeUint(count);
+    this.out.writeAscii('\n0000000000 65535 f \n');
     for (let i = 1; i < count; i++) {
-      xrefLines.push(`${String(this.objOffsets[i]).padStart(10, '0')} 00000 n \n`);
+      this.out.writeZeroPadded10(this.offsets[i]);
+      this.out.writeAscii(' 00000 n \n');
     }
-    this.pushAscii(
-      xrefLines.join('') +
-        `trailer\n<< /Size ${count} /Root ${rootId} 0 R /Info ${infoId} 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`
-    );
-
-    const out = new Uint8Array(this.offset);
-    let pos = 0;
-    for (const chunk of this.chunks) {
-      out.set(chunk, pos);
-      pos += chunk.length;
-    }
-    return out;
+    this.out.writeAscii('trailer\n<< /Size ');
+    this.out.writeUint(count);
+    this.out.writeAscii(' /Root ');
+    this.out.writeUint(rootId);
+    this.out.writeAscii(' 0 R /Info ');
+    this.out.writeUint(infoId);
+    this.out.writeAscii(' 0 R >>\nstartxref\n');
+    this.out.writeUint(xrefOffset);
+    this.out.writeAscii('\n%%EOF\n');
+    return this.out.toUint8Array();
   }
 }
 
-function addEmbeddedCidFont(pdf: PdfBuilder, prepared: PreparedFont): number {
+function addEmbeddedCidFont(pdf: PdfDocWriter, prepared: PreparedFont): number {
   const { data, cffBytes, toUnicodeBytes, widthsArrayStr } = prepared;
-
   const fontFileId = pdf.addStreamObject(
     `<< /Length ${cffBytes.length} /Length1 ${data.cffLength} /Filter /FlateDecode /Subtype /CIDFontType0C >>`,
     cffBytes
   );
-
   const fontDescId = pdf.addObject(
     `<< /Type /FontDescriptor /FontName /${data.name} /Flags 4 ` +
       `/FontBBox [${data.bbox.join(' ')}] /ItalicAngle 0 ` +
@@ -407,21 +609,33 @@ function addEmbeddedCidFont(pdf: PdfBuilder, prepared: PreparedFont): number {
       `/CapHeight ${data.capHeight} /StemV ${data.stemV} ` +
       `/FontFile3 ${fontFileId} 0 R >>`
   );
-
   const cidFontId = pdf.addObject(
     `<< /Type /Font /Subtype /CIDFontType0 /BaseFont /${data.name} ` +
       `/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> ` +
       `/FontDescriptor ${fontDescId} 0 R /W ${widthsArrayStr} >>`
   );
-
-  const toUnicodeId = pdf.addStreamObject(
-    `<< /Length ${toUnicodeBytes.length} >>`,
-    toUnicodeBytes
-  );
-
+  const toUnicodeId = pdf.addStreamObject(`<< /Length ${toUnicodeBytes.length} >>`, toUnicodeBytes);
   return pdf.addObject(
     `<< /Type /Font /Subtype /Type0 /BaseFont /${data.name} /Encoding /Identity-H ` +
       `/DescendantFonts [${cidFontId} 0 R] /ToUnicode ${toUnicodeId} 0 R >>`
+  );
+}
+
+function addCode128Type3Font(pdf: PdfDocWriter): number {
+  const charProcEntries: string[] = [];
+  for (let i = 0; i < TYPE3_CHARPROC_BYTES.length; i++) {
+    const procBytes = TYPE3_CHARPROC_BYTES[i];
+    const procId = pdf.addStreamObject(`<< /Length ${procBytes.length} >>`, procBytes);
+    charProcEntries.push(`/g${i} ${procId} 0 R`);
+  }
+  const charProcsId = pdf.addObject(`<< ${charProcEntries.join(' ')} >>`);
+  const encodingId = pdf.addObject(
+    `<< /Type /Encoding /Differences [0 ${TYPE3_GLYPH_NAMES}] >>`
+  );
+  return pdf.addObject(
+    `<< /Type /Font /Subtype /Type3 /FontBBox [0 0 13000 1000] ` +
+      `/FontMatrix [0.001 0 0 0.001 0 0] /CharProcs ${charProcsId} 0 R ` +
+      `/Encoding ${encodingId} 0 R /FirstChar 0 /LastChar 106 /Widths [${TYPE3_WIDTHS}] >>`
   );
 }
 
@@ -491,119 +705,79 @@ export class PdfGenerator {
   }
 
   /**
-   * Generate a complete print-ready vector PDF as Uint8Array.
-   * Uses a shared PDF Form XObject for the static card text/icons so each card instance
-   * only stores a translation matrix + crisp vector Code 128 bars + barcode text.
+   * Generate a print-ready pure-vector PDF as Uint8Array.
    */
   static generatePdf(options: GiftCardOptions): Uint8Array {
     const barcodes = options.barcodes && options.barcodes.length > 0 ? options.barcodes : ['V0'];
+    const totalCards = barcodes.length;
+    const totalPages = Math.ceil(totalCards / CARDS_PER_PAGE);
     const texts = this.getCardTexts(options.amount, options.expiryDate);
 
-    const pdf = new PdfBuilder();
+    // Pre-allocate tight capacity to avoid reallocations (fonts ~95 KB + ~145 B/card + ~180 B/page)
+    const pdf = new PdfDocWriter(100_000 + totalCards * 145 + totalPages * 200);
+
     const regularFontId = addEmbeddedCidFont(pdf, FONT_REGULAR);
     const boldFontId = addEmbeddedCidFont(pdf, FONT_BOLD);
     const helveticaFontId = pdf.addObject(
       '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'
     );
+    const barcodeFontId = addCode128Type3Font(pdf);
 
-    const cardWidthPt = mm(PAPER_CONFIG.cardWidthMm);
-    const cardHeightPt = mm(PAPER_CONFIG.cardHeightMm);
-
-    // Build shared Form XObject containing the static card text and social icons once!
-    // Massive speedup & tiny file size even for hundreds of cards.
-    const staticTpl = buildStaticCardTemplate(texts);
-    const cardStaticBytes = encoder.encode(`${staticTpl.uzTitleOps}\n${staticTpl.footerOps}\n`);
+    const cardStaticBytes = buildStaticCardBytes(texts);
     const cardStaticXObjId = pdf.addStreamObject(
       `<< /Type /XObject /Subtype /Form /FormType 1 ` +
-        `/BBox [0 0 ${n2(cardWidthPt)} ${n2(cardHeightPt)}] ` +
+        `/BBox [0 0 ${n2(CARD_WIDTH_PT)} ${n2(CARD_HEIGHT_PT)}] ` +
         `/Resources << /Font << /F1 ${regularFontId} 0 R /F2 ${boldFontId} 0 R >> >> ` +
         `/Length ${cardStaticBytes.length} >>`,
       cardStaticBytes
     );
 
     const pageResourcesId = pdf.addObject(
-      `<< /Font << /F1 ${regularFontId} 0 R /F2 ${boldFontId} 0 R /F3 ${helveticaFontId} 0 R >> ` +
-        `/XObject << /CardStatic ${cardStaticXObjId} 0 R >> >>`
+      `<< /Font << /H ${helveticaFontId} 0 R /B ${barcodeFontId} 0 R >> ` +
+        `/XObject << /S ${cardStaticXObjId} 0 R >> >>`
     );
 
     const pagesId = pdf.reserveObject();
-    const pageIds: number[] = [];
+    const pageIds: number[] = new Array(totalPages);
+    const mediaBoxStr = `[0 0 ${n2(PAPER_WIDTH_PT)} ${n2(PAPER_HEIGHT_PT)}]`;
+    const symBuf = new Uint8Array(128);
+    const out = pdf.out;
 
-    const outerWidthPt = mm(PAPER_CONFIG.outerCardWidthMm);
-    const outerHeightPt = mm(PAPER_CONFIG.outerCardHeightMm);
-    const gapXPt = mm(PAPER_CONFIG.horizontalGapMm);
-    const gapYPt = mm(PAPER_CONFIG.verticalGapMm);
-    const marginLeftPt = mm(PAPER_CONFIG.marginLeftMm);
-    const marginTopPt = mm(PAPER_CONFIG.marginTopMm);
-    const innerOffsetX = (outerWidthPt - cardWidthPt) / 2;
-    const innerOffsetY = (outerHeightPt - cardHeightPt) / 2;
-
-    const padTopPt = mm(2.8);
-    const padLeftPt = mm(4.0);
-    const contentWidthPt = cardWidthPt - mm(8.0);
-    const barWidthPt = mm(28.0);
-    const barHeightPt = mm(8.0);
-    const barLocalX = padLeftPt + (contentWidthPt - barWidthPt) / 2;
-    const barLocalBottomY = cardHeightPt - (padTopPt + barHeightPt);
-    const barcodeTextBaselineLocalY =
-      cardHeightPt - (padTopPt + barHeightPt + mm(0.6) + (HELVETICA_ASCENDER / 1000) * 6.8);
-
-    const totalPages = Math.ceil(barcodes.length / CARDS_PER_PAGE);
-
+    let cardIdx = 0;
     for (let pageIdx = 0; pageIdx < totalPages; pageIdx++) {
-      const startIdx = pageIdx * CARDS_PER_PAGE;
-      const pageBarcodes = barcodes.slice(startIdx, startIdx + CARDS_PER_PAGE);
-      const streamParts: string[] = [
-        // White page background
-        `1 g 0 0 ${n2(PAPER_WIDTH_PT)} ${n2(PAPER_HEIGHT_PT)} re f`
-      ];
+      const { id: contentId, lenOffset, streamStart } = pdf.beginStreamObject();
+      out.writeBytes(PAGE_BG_BYTES);
 
-      for (let i = 0; i < pageBarcodes.length; i++) {
-        const barcodeVal = pageBarcodes[i];
-        const col = Math.floor(i / PAPER_CONFIG.rows);
-        const row = i % PAPER_CONFIG.rows;
+      const pageEnd = Math.min(totalCards, cardIdx + CARDS_PER_PAGE);
+      let slot = 0;
+      while (cardIdx < pageEnd) {
+        const barcodeVal = barcodes[cardIdx++];
+        const encoded = encodeCode128SymbolsInto(barcodeVal, symBuf);
 
-        const outerX = marginLeftPt + col * (outerWidthPt + gapXPt);
-        const outerY = marginTopPt + row * (outerHeightPt + gapYPt);
-        const cardX = outerX + innerOffsetX;
-        const cardTopY = outerY + innerOffsetY;
-        const cardBottomPdfY = toPdfY(cardTopY + cardHeightPt);
+        out.writeBytes(SLOT_PREFIX_BYTES[slot++]);
+        out.writeBytes(getSxBytes(encoded.totalModules));
+        out.writeBytes(BAR_MATRIX_SUFFIX_BYTES);
+        out.writeEscapedRawBytes(symBuf, encoded.length);
+        out.writeBytes(BAR_FONT_TO_TEXT_BYTES);
 
-        // Place static card template via translation matrix
-        streamParts.push(`q 1 0 0 1 ${n2(cardX)} ${n2(cardBottomPdfY)} cm /CardStatic Do 0 g`);
-
-        // Vector Code 128 barcode rectangles
-        const layout = encodeCode128Bars(barcodeVal);
-        const moduleW = barWidthPt / layout.totalModules;
-        for (let b = 0; b < layout.bars.length; b++) {
-          const bar = layout.bars[b];
-          const bx = barLocalX + bar.x * moduleW;
-          const bw = bar.w * moduleW;
-          streamParts.push(`${n2(bx)} ${n2(barLocalBottomY)} ${n2(bw)} ${n2(barHeightPt)} re`);
-        }
-        streamParts.push('f');
-
-        // Barcode label text centered below bars (Helvetica 6.8pt, charSpacing 0.3)
-        const safeLabel = escapePdfLiteral(barcodeVal);
-        const textWidth = measureHelveticaWidth(barcodeVal, 6.8, 0.3);
-        const textLocalX = barLocalX + (barWidthPt - textWidth) / 2;
-        streamParts.push(
-          `BT /F3 6.8 Tf 0.3 Tc 1 0 0 1 ${n2(textLocalX)} ${n2(barcodeTextBaselineLocalY)} Tm (${safeLabel}) Tj 0 Tc ET Q`
-        );
+        const textWidth = measureHelveticaWidth68(barcodeVal);
+        out.writeFixed1(BAR_CENTER_X - textWidth * 0.5);
+        out.writeByte(32); // ' '
+        out.writeAscii(BAR_TEXT_Y_STR);
+        out.writeAscii(' Tm (');
+        out.writeEscapedAsciiText(barcodeVal);
+        out.writeBytes(TEXT_TAIL_BYTES);
       }
 
-      const contentBytes = encoder.encode(streamParts.join('\n'));
-      const contentId = pdf.addStreamObject(`<< /Length ${contentBytes.length} >>`, contentBytes);
-      const pageId = pdf.addObject(
-        `<< /Type /Page /Parent ${pagesId} 0 R ` +
-          `/MediaBox [0 0 ${n2(PAPER_WIDTH_PT)} ${n2(PAPER_HEIGHT_PT)}] ` +
+      pdf.endStreamObject(lenOffset, streamStart);
+      pageIds[pageIdx] = pdf.addObject(
+        `<< /Type /Page /Parent ${pagesId} 0 R /MediaBox ${mediaBoxStr} ` +
           `/Resources ${pageResourcesId} 0 R /Contents ${contentId} 0 R >>`
       );
-      pageIds.push(pageId);
     }
 
     const kidsStr = pageIds.map((id) => `${id} 0 R`).join(' ');
-    pdf.writeReservedObject(pagesId, `<< /Type /Pages /Kids [${kidsStr}] /Count ${pageIds.length} >>`);
+    pdf.writeReservedObject(pagesId, `<< /Type /Pages /Kids [${kidsStr}] /Count ${totalPages} >>`);
 
     const catalogId = pdf.addObject(`<< /Type /Catalog /Pages ${pagesId} 0 R >>`);
     const infoId = pdf.addObject(

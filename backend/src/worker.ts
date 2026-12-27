@@ -206,7 +206,12 @@ export default {
         const barcodes = parsed.length > 0 ? parsed : ['V0'];
         if (barcodes.length > MAX_BARCODES_PER_REQUEST) {
           return jsonResponse(
-            { success: false, error: `Maximum ${MAX_BARCODES_PER_REQUEST} barcodes allowed per request` },
+            {
+              success: false,
+              maxBarcodes: MAX_BARCODES_PER_REQUEST,
+              received: barcodes.length,
+              error: `Maksimal ${MAX_BARCODES_PER_REQUEST} ta barkod bir so‘rovda qabul qilinadi (yuborildi: ${barcodes.length})`
+            },
             400,
             corsHeaders
           );
@@ -239,7 +244,12 @@ export default {
         const barcodes = parsed.length > 0 ? parsed : ['V0'];
         if (barcodes.length > MAX_BARCODES_PER_REQUEST) {
           return jsonResponse(
-            { success: false, error: `Maximum ${MAX_BARCODES_PER_REQUEST} barcodes allowed per request` },
+            {
+              success: false,
+              maxBarcodes: MAX_BARCODES_PER_REQUEST,
+              received: barcodes.length,
+              error: `Maksimal ${MAX_BARCODES_PER_REQUEST} ta barkod bir so‘rovda qabul qilinadi (yuborildi: ${barcodes.length})`
+            },
             400,
             corsHeaders
           );

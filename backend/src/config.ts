@@ -19,4 +19,4 @@ export const PAPER_CONFIG = {
 
 export const CARDS_PER_PAGE = PAPER_CONFIG.columns * PAPER_CONFIG.rows; // 21
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
-export const MAX_BARCODES_PER_REQUEST = 2000;
+export const MAX_BARCODES_PER_REQUEST = 10000;
