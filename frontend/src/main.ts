@@ -602,13 +602,13 @@ btnQuickPrint.addEventListener('click', () => {
   window.print();
 });
 
-// API URL Router (Direct connection to Render on production, relative in local development)
+// API URL Router (Direct connection to Cloudflare Worker on production, relative in local development)
 function getApiUrl(endpoint: string): string {
   const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
   if (isLocal) {
     return endpoint;
   }
-  const base = (import.meta as any).env?.VITE_API_URL || 'https://giftcard-design.fly.dev';
+  const base = (import.meta as any).env?.VITE_API_URL || 'https://giftcard-design-api.mukhammadrizo19.workers.dev';
   return `${base.replace(/\/$/, '')}${endpoint}`;
 }
 

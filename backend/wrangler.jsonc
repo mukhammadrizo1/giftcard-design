@@ -1,0 +1,31 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "giftcard-design-api",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-27",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "vars": {
+    "CORS_ORIGIN": "*"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "BOT_SESSIONS",
+      "id": "ad7ec7cf573b480c8c4af997e12de69e"
+    }
+  ]
+  // Secrets (never commit values here):
+  //   npx wrangler secret put BOT_TOKEN
+  //   npx wrangler secret put TELEGRAM_WEBHOOK_SECRET   (optional)
+}

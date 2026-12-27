@@ -1,6 +1,6 @@
 {
   "name": "giftcard-design",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "workspaces": [
     "backend",
@@ -13,9 +13,8 @@
     "build": "npm run build:backend && npm run build:frontend",
     "build:backend": "cd backend && npm run build",
     "build:frontend": "cd frontend && npm run build",
-    "start": "cd backend && npm run start",
-    "test:pdf": "cd backend && npm run test:pdf",
-    "test:api": "cd backend && npm run test:api"
+    "deploy:backend": "cd backend && npm run deploy",
+    "test:pdf": "cd backend && npm run test:pdf"
   },
   "devDependencies": {
     "concurrently": "^9.1.2"
