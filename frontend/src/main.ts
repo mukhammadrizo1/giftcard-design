@@ -638,7 +638,16 @@ btnDownloadPdf.addEventListener('click', async () => {
     progressBarFill.style.width = '80%';
 
     if (!response.ok) {
-      throw new Error(`${dict.serverError}: ${response.statusText}`);
+      let errorMsg = `${dict.serverError}: ${response.statusText || response.status}`;
+      try {
+        const errData = (await response.json()) as { error?: string };
+        if (errData?.error) {
+          errorMsg = errData.error;
+        }
+      } catch {
+        // Fallback to HTTP status text if body is not JSON
+      }
+      throw new Error(errorMsg);
     }
 
     const blob = await response.blob();
